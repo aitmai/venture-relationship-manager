@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
+import { buildFollowUpPrompt, daysSince, missingDetails } from "./followUpPrompt.js";
 
 // ── Config — reads from .env file (never hardcode tokens) ───────────────────
 const HUBSPOT_TOKEN = import.meta.env.VITE_HUBSPOT_TOKEN;
@@ -42,12 +43,12 @@ const STATUS_CFG = {
 const ITYPE_ICON = { Call:"📞", Email:"✉️", Meeting:"🤝", Note:"📝" };
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
-function daysSince(d){ return d ? Math.floor((Date.now()-new Date(d))/86400000) : 999; }
+function contactAge(date, suffix){ const d = daysSince(date); return d===null ? "last contact unknown" : `${d}${suffix}`; }
 function today(){ return new Date().toISOString().split("T")[0]; }
 
 function healthScore(fund){
   let s = 80;
-  const d = daysSince(fund.lastContact);
+  const d = daysSince(fund.lastContact) ?? 999; // unknown date counts as overdue
   if(d>30) s-=40; else if(d>14) s-=20; else if(d>7) s-=10;
   if(fund.status==="At Risk") s-=30;
   if(fund.status==="Thriving") s+=15;
@@ -118,7 +119,7 @@ function hsContactToFund(c){
     strategy:   p.jobtitle||"—",
     aum:        p.annualrevenue||"—",
     status:     p.lifecyclestage==="customer"?"Thriving":p.lifecyclestage==="lead"?"New":"Active",
-    lastContact:p.notes_last_updated?p.notes_last_updated.split("T")[0]:today(),
+    lastContact:p.notes_last_updated?p.notes_last_updated.split("T")[0]:"",
     nextAction: p.hs_sales_email_last_replied||"Follow up",
     nextDate:   today(),
     notes:      p.message||"",
@@ -145,7 +146,7 @@ function notionPageToFund(page){
     strategy:     getText(p["Strategy"]),
     aum:          getText(p["AUM"]),
     status:       getSelect(p["Status"])||"Active",
-    lastContact:  getDate(p["Last Contact"])||today(),
+    lastContact:  getDate(p["Last Contact"]),
     nextAction:   getText(p["Next Action"])||"Follow up",
     nextDate:     today(),
     notes:        getText(p["Notes"]),
@@ -295,7 +296,7 @@ export default function VentureRM() {
           "Strategy":  { rich_text:[{ text:{ content: fund.strategy } }] },
           "AUM":       { rich_text:[{ text:{ content: fund.aum } }] },
           "Status":    { select:{ name: fund.status } },
-          "Last Contact":{ date:{ start: fund.lastContact||today() } },
+          "Last Contact":{ date: fund.lastContact ? { start: fund.lastContact } : null },
           "Next Action":{ rich_text:[{ text:{ content: fund.nextAction } }] },
           "Notes":     { rich_text:[{ text:{ content: fund.notes } }] },
         }
@@ -339,7 +340,7 @@ export default function VentureRM() {
   // ── Add fund ───────────────────────────────────────────────────────────────
   async function addFund(){
     if(!newFund.name||!newFund.gp){ notify("Fund name and GP name are required","error"); return; }
-    const fund = { ...newFund, id:`local-${Date.now()}`, source:"local", interactions:[{ date:today(), type:"Note", summary:"Fund manager added to portfolio." }], lastContact:today(), nextDate:today(), notionPageId:null, hubspotId:null };
+    const fund = { ...newFund, id:`local-${Date.now()}`, source:"local", interactions:[{ date:today(), type:"Note", summary:"Fund manager added to portfolio.", auto:true }], lastContact:"", nextDate:today(), notionPageId:null, hubspotId:null };
     
     let notionId=null, hubspotId=null;
     if(pushTarget==="notion"||pushTarget==="both"){
@@ -395,37 +396,10 @@ export default function VentureRM() {
   // ── AI follow-up drafter ───────────────────────────────────────────────────
   async function generateFollowUp(){
     if(!selected) return;
+    const missing = missingDetails(selected);
+    if(missing.length && !window.confirm(`Missing for ${selected.name}:\n\n- ${missing.join("\n- ")}\n\nThe draft will be more general. Check it carefully before sending. Continue?`)) return;
     setAiLoading(true); setAiDraft("");
-    const goalMap = {
-      "check-in":"a warm check-in to see how their fund operations are going",
-      "lp-update":"encouraging them to send their latest LP update and offering Decile Hub reporting tools",
-      "re-engage":"re-engaging a fund manager who has gone quiet — warm, not pushy",
-      "qbr":"scheduling a quarterly business review to discuss fund progress and platform needs",
-      "resource":"sharing a useful VC Lab resource or Decile Hub feature relevant to their stage",
-    };
-    const prompt = `You are a Venture Associate at Decile Group, which runs VC Lab and Decile Hub — a platform helping emerging fund managers launch and scale VC funds.
-
-Write a concise, ${aiTone} follow-up email for:
-
-Fund: ${selected.name}
-GP: ${selected.gp}
-Stage: ${selected.stage}
-Strategy: ${selected.strategy}
-Status: ${selected.status}
-Last Contact: ${selected.lastContact} (${daysSince(selected.lastContact)} days ago)
-Next Action: ${selected.nextAction}
-Notes: ${selected.notes}
-Recent interaction: ${selected.interactions?.[0]?.summary||"None"}
-
-Goal: ${goalMap[aiGoal]||aiGoal}
-
-Rules:
-- 3–4 short paragraphs
-- Address GP by first name
-- Reference something specific from their history
-- One clear call to action
-- Sign off as "Hank" from Decile Group
-- Write fully ready-to-send — no placeholders`;
+    const prompt = buildFollowUpPrompt(selected, aiGoal, aiTone);
 
     try {
       const res = await fetch("https://api.anthropic.com/v1/messages",{
@@ -489,7 +463,7 @@ Rules:
             <div style={{ fontSize:13, fontWeight:700, color:C.red, marginBottom:8 }}>⚠️ Needs Attention</div>
             {atRisk.map(f=>(
               <div key={f.id} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:6 }}>
-                <span style={{ fontSize:13 }}><b>{f.gp}</b> · <span style={{ color:C.gray400 }}>{f.name}</span> · {daysSince(f.lastContact)}d silent</span>
+                <span style={{ fontSize:13 }}><b>{f.gp}</b> · <span style={{ color:C.gray400 }}>{f.name}</span> · {contactAge(f.lastContact,"d silent")}</span>
                 <button style={S.btn("danger")} onClick={()=>{ setSelected(f); setAiGoal("re-engage"); setView("compose"); }}>Draft Re-engage</button>
               </div>
             ))}
@@ -524,7 +498,7 @@ Rules:
                   <div style={{ marginTop:8, display:"flex", flexWrap:"wrap", gap:4, alignItems:"center" }}>
                     <span style={S.badge(fund.status)}>{fund.status}</span>
                     {fund.aum&&fund.aum!=="—"&&<span style={S.tag}>{fund.aum}</span>}
-                    <span style={S.tag}>{daysSince(fund.lastContact)}d since contact</span>
+                    <span style={S.tag}>{contactAge(fund.lastContact,"d since contact")}</span>
                   </div>
                 </div>
                 <div style={{ textAlign:"center", minWidth:70 }}>
@@ -574,7 +548,7 @@ Rules:
             <div style={{ textAlign:"center" }}>
               <div style={{ fontSize:10, color:C.gray400, fontWeight:700, textTransform:"uppercase" }}>Health Score</div>
               <div style={{ fontSize:44, fontWeight:900, color:scoreColor(score), lineHeight:1 }}>{score}</div>
-              <div style={{ fontSize:11, color:C.gray400 }}>{daysSince(selected.lastContact)}d since contact</div>
+              <div style={{ fontSize:11, color:C.gray400 }}>{contactAge(selected.lastContact,"d since contact")}</div>
             </div>
           </div>
           <div style={{ marginTop:14, display:"flex", gap:6, flexWrap:"wrap", alignItems:"center" }}>
@@ -650,7 +624,7 @@ Rules:
         <button style={{ ...S.btn("ghost"), marginBottom:14, paddingLeft:0 }} onClick={()=>setView("detail")}>← Back</button>
         <div style={{ fontSize:18, fontWeight:900, marginBottom:2 }}>AI Follow-Up Drafter</div>
         <div style={{ fontSize:13, color:C.gray400, marginBottom:20 }}>
-          {selected.name} · {selected.gp} · Last contact {daysSince(selected.lastContact)} days ago
+          {selected.name} · {selected.gp} · {contactAge(selected.lastContact," days since last contact")}
         </div>
 
         <div style={S.card}>
